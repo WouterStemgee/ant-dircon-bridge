@@ -138,3 +138,15 @@ def test_stale_readings_report_zero():
 
 def test_ok_frame_header():
     assert frame(MSG_READ, 300, RESP_OK, b"xy") == bytes([1, 3, 44, 0, 0, 2]) + b"xy"
+
+
+def test_unknown_message_id_gets_error_frame():
+    srv, _, _ = server()
+    [(msg, seq, _)] = parse(b"".join(srv.process(dircon.Client(FakeWriter()), 0x42, 5, b"")))
+    assert (msg, seq) == (dircon.MSG_ERROR, 5)
+
+
+def test_short_control_point_write_is_not_supported():
+    srv, _, controls = server()
+    assert srv.control_point(b"\x05\x10") == bytes([0x80, 0x05, 0x02])  # power needs 2 bytes
+    assert controls.queue.empty()

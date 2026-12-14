@@ -142,54 +142,98 @@ class Bridge:
 
     # -- ANT+ side, in the main thread
     def run_ant(self) -> int:
+        """Open the stick and run the ANT+ side until it stops; returns the exit code."""
+        opener = StickOpener(self.args)
+        while True:
+            if self.args.wait:
+                wait_for_stick()
+            opened = opener.open(self.state, self.controls)
+            if isinstance(opened, int):
+                return opened
+            if opened is None:
+                continue
+            self.link = opened
+            code = self._run_link(opened)
+            if code is not None:
+                return code
+            opener.warned = False
+
+    def _run_link(self, link) -> int | None:
+        """Run until the link stops: an exit code, or None to open the stick again."""
+        hr = "" if self.args.no_hr else " and heart-rate strap"
+        log.info("ANT+ stick open; looking for the trainer%s", hr)
+        try:
+            link.run()
+        finally:
+            link.stop()
+        if not link.stick_lost.is_set():
+            return 0
+        if not self.args.wait:
+            log.error("Plug the stick back in and start the bridge again (or use --wait).")
+            return EXIT_STICK_LOST
+        return None
+
+
+def wait_for_stick(poll_s: float = 2.0) -> None:
+    from .ant import stick_present
+
+    if stick_present():
+        return
+    log.info("waiting for the ANT+ stick to be plugged in...")
+    while not stick_present():
+        time.sleep(poll_s)
+    time.sleep(2)  # let the OS finish setting it up
+
+
+class StickOpener:
+    """Opens the ANT+ link, deciding per failure whether to retry or give up."""
+
+    MAX_UNANSWERED = 5
+
+    def __init__(self, args: argparse.Namespace, sleep=time.sleep):
+        self.args = args
+        self.sleep = sleep
+        self.unanswered = 0
+        self.warned = False
+
+    def open(self, state, controls):
+        """An AntLink, an exit code to give up with, or None to try again."""
         from openant.base.driver import DriverNotFound
         from openant.easy.exception import AntException
         from usb.core import USBError
 
-        from .ant import AntLink, stick_present
+        from .ant import AntLink
 
         hr_id = None if self.args.no_hr else self.args.hr_id
-        waited = False
-        attempts = 0
-        while True:
-            if self.args.wait and not stick_present():
-                log.info("waiting for the ANT+ stick to be plugged in...")
-                while not stick_present():
-                    time.sleep(2)
-                time.sleep(2)  # let the OS finish setting it up
-                waited = True
-            try:
-                self.link = AntLink(self.state, self.controls, self.args.fec_id, hr_id)
-            except AntException as e:
-                # The stick is there but didn't answer, typically just after another program let go.
-                attempts += 1
-                if attempts >= 5:
-                    log.error("The ANT+ stick isn't answering (%s). Unplug it and plug it back in.", e)
-                    return EXIT_NO_STICK
-                log.warning("The ANT+ stick didn't answer (%s); trying again", e)
-                time.sleep(2)
-                continue
-            except (DriverNotFound, USBError) as e:
-                if not self.args.wait:
-                    log.error("No usable ANT+ stick found (%s). %s", e or "not found", STICK_BUSY_HINT)
-                    return EXIT_NO_STICK
-                if not waited:
-                    log.warning("Can't open the ANT+ stick yet (%s). %s", e or "not found", STICK_BUSY_HINT)
-                    waited = True
-                time.sleep(5)
-                continue
-            attempts = 0
-            log.info("ANT+ stick open; looking for the trainer%s", "" if hr_id is None else " and heart-rate strap")
-            try:
-                self.link.run()
-            finally:
-                self.link.stop()
-            if not self.link.stick_lost.is_set():
-                return 0
-            if not self.args.wait:
-                log.error("Plug the stick back in and start the bridge again (or use --wait).")
-                return EXIT_STICK_LOST
-            waited = False
+        try:
+            link = AntLink(state, controls, self.args.fec_id, hr_id)
+        except AntException as e:
+            return self.unanswered_stick(e)
+        except (DriverNotFound, USBError) as e:
+            return self.unavailable_stick(e)
+        self.unanswered = 0
+        return link
+
+    def unanswered_stick(self, error: Exception) -> int | None:
+        # The stick is there but didn't answer, typically just after another program let go of it.
+        self.unanswered += 1
+        if self.unanswered >= self.MAX_UNANSWERED:
+            log.error("The ANT+ stick isn't answering (%s). Unplug it and plug it back in.", error)
+            return EXIT_NO_STICK
+        log.warning("The ANT+ stick didn't answer (%s); trying again", error)
+        self.sleep(2)
+        return None
+
+    def unavailable_stick(self, error: Exception) -> int | None:
+        reason = str(error) or "not found"
+        if not self.args.wait:
+            log.error("No usable ANT+ stick found (%s). %s", reason, STICK_BUSY_HINT)
+            return EXIT_NO_STICK
+        if not self.warned:
+            log.warning("Can't open the ANT+ stick yet (%s). %s", reason, STICK_BUSY_HINT)
+            self.warned = True
+        self.sleep(5)
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:
