@@ -5,6 +5,14 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- A screenshot of MyWhoosh paired with the bridge in the README.
+
+### Fixed
+- Retry instead of crashing when the stick doesn't answer at start-up (it can miss the first
+  commands right after another program let go of it), and don't leave a hung process holding
+  the stick.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

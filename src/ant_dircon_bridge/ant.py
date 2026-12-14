@@ -54,22 +54,30 @@ class AntLink:
         self.controls = controls
         self.stick_lost = threading.Event()  # the stick left the USB bus
         self.stopped = threading.Event()
-        self.node = Node()
-        self.node.set_network_key(0x00, ANTPLUS_NETWORK_KEY)
+        self.node = Node()  # starts openant's USB threads
+        try:
+            # The stick can miss the first commands right after another program let go of it
+            # (openant then raises AntException). Stop the node's threads, or they keep the
+            # process alive and the stick claimed.
+            self.node.set_network_key(0x00, ANTPLUS_NETWORK_KEY)
 
-        self.fe = FitnessEquipment(self.node, device_id=fec_id)
-        self.fe.on_found = lambda: log.info("ANT+ trainer found (FE-C id %s)", self.fe.device_id)
-        self.fe.on_device_data = self._on_fe
-        self._fe_on_data = self.fe.on_data
-        self.fe.on_data = self._on_fe_raw
+            self.fe = FitnessEquipment(self.node, device_id=fec_id)
+            self.fe.on_found = lambda: log.info("ANT+ trainer found (FE-C id %s)", self.fe.device_id)
+            self.fe.on_device_data = self._on_fe
+            self._fe_on_data = self.fe.on_data
+            self.fe.on_data = self._on_fe_raw
 
-        self.hr = None
-        if hr_id is not None:
-            self.hr = HeartRate(self.node, device_id=hr_id)
-            self.hr.on_found = lambda: log.info("ANT+ heart-rate strap found (id %s)", self.hr.device_id)
-            self.hr.on_device_data = self._on_hr
-            self._hr_on_data = self.hr.on_data
-            self.hr.on_data = self._on_hr_raw
+            self.hr = None
+            if hr_id is not None:
+                self.hr = HeartRate(self.node, device_id=hr_id)
+                self.hr.on_found = lambda: log.info("ANT+ heart-rate strap found (id %s)", self.hr.device_id)
+                self.hr.on_device_data = self._on_hr
+                self._hr_on_data = self.hr.on_data
+                self.hr.on_data = self._on_hr_raw
+        except BaseException:
+            with contextlib.suppress(Exception):
+                self.node.stop()
+            raise
 
         self._status_cond = threading.Condition()
         self._last_status: tuple[float, list[int]] | None = None

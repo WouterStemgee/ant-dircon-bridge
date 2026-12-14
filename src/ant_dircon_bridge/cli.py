@@ -143,12 +143,14 @@ class Bridge:
     # -- ANT+ side, in the main thread
     def run_ant(self) -> int:
         from openant.base.driver import DriverNotFound
+        from openant.easy.exception import AntException
         from usb.core import USBError
 
         from .ant import AntLink, stick_present
 
         hr_id = None if self.args.no_hr else self.args.hr_id
         waited = False
+        attempts = 0
         while True:
             if self.args.wait and not stick_present():
                 log.info("waiting for the ANT+ stick to be plugged in...")
@@ -158,6 +160,15 @@ class Bridge:
                 waited = True
             try:
                 self.link = AntLink(self.state, self.controls, self.args.fec_id, hr_id)
+            except AntException as e:
+                # The stick is there but didn't answer, typically just after another program let go.
+                attempts += 1
+                if attempts >= 5:
+                    log.error("The ANT+ stick isn't answering (%s). Unplug it and plug it back in.", e)
+                    return EXIT_NO_STICK
+                log.warning("The ANT+ stick didn't answer (%s); trying again", e)
+                time.sleep(2)
+                continue
             except (DriverNotFound, USBError) as e:
                 if not self.args.wait:
                     log.error("No usable ANT+ stick found (%s). %s", e or "not found", STICK_BUSY_HINT)
@@ -167,6 +178,7 @@ class Bridge:
                     waited = True
                 time.sleep(5)
                 continue
+            attempts = 0
             log.info("ANT+ stick open; looking for the trainer%s", "" if hr_id is None else " and heart-rate strap")
             try:
                 self.link.run()
