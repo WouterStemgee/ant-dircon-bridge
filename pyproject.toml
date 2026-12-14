@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ant-dircon-bridge"
+description = "Share an ANT+ FE-C smart trainer on your network as a Wahoo Direct Connect device, so apps that only speak Bluetooth or LAN can control it."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "ant-dircon-bridge contributors" }]
+keywords = ["ant+", "fe-c", "ftms", "dircon", "wahoo", "smart trainer", "erg", "indoor cycling", "zwift", "mywhoosh"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Games/Entertainment",
+    "Topic :: System :: Hardware",
+]
+dependencies = [
+    "openant>=1.3,<2",
+    "pyusb>=1.2",
+    "zeroconf>=0.130",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+ant-dircon-bridge = "ant_dircon_bridge.cli:main"
+
+[project.urls]
+Documentation = "https://github.com/WouterStemgee/ant-dircon-bridge#readme"
+Issues = "https://github.com/WouterStemgee/ant-dircon-bridge/issues"
+Source = "https://github.com/WouterStemgee/ant-dircon-bridge"
+
+[tool.hatch.version]
+path = "src/ant_dircon_bridge/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ant_dircon_bridge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
