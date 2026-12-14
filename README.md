@@ -166,6 +166,12 @@ sequenceDiagram
    Direct Connect / Wahoo Direct Connect. It is one device that provides all three roles:
    *controllable trainer*, *power source* and *heart rate*.
 
+   ![MyWhoosh's Device Connection screen with power, heart rate, cadence and the controllable
+   trainer all connected over LAN to the bridge](docs/images/mywhoosh-device-connection.jpg)
+
+   *MyWhoosh on macOS with every role served by the bridge over LAN (the LAN icon on each tile).
+   Here the bridge was started with `--name "Flux ANT Bridge"`.*
+
 > **macOS:** the first time, macOS may ask whether your terminal (or Python) may "find devices on
 > your local network". The bridge needs that to announce itself. MyWhoosh may also ask for the same
 > permission to find it.
