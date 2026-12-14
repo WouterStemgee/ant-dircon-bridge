@@ -108,6 +108,22 @@ def split_frames(buf: bytes) -> tuple[list[tuple[int, int, bytes]], bytes]:
     return out, buf
 
 
+class Request:
+    """One DirCon request, with the UUID it is about."""
+
+    def __init__(self, msg_id: int, seq: int, payload: bytes):
+        self.msg_id, self.seq, self.payload = msg_id, seq, payload
+        self.uid = payload[:16]
+        self.short = UUID_TO_SHORT.get(self.uid)
+
+    def reply(self, resp: int, payload: bytes = b"") -> bytes:
+        return frame(self.msg_id, self.seq, resp, payload)
+
+    def unknown_characteristic(self) -> bytes:
+        log.debug("app: message 0x%02X for unknown uuid %s", self.msg_id, self.uid.hex())
+        return self.reply(RESP_CHAR_NOT_FOUND, self.uid)
+
+
 class Client:
     def __init__(self, writer):
         self.writer = writer
@@ -143,77 +159,94 @@ class DirconServer:
             writer.close()
 
     def process(self, client: Client, msg_id: int, seq: int, payload: bytes) -> list[bytes]:
-        if msg_id == MSG_DISCOVER_SERVICES:
-            log.debug("app: discover services")
-            return [frame(msg_id, seq, RESP_OK, b"".join(u16(s) for s in SERVICES))]
+        """Answer one DirCon request: a list of frames to send back."""
+        handler = {
+            MSG_DISCOVER_SERVICES: self._discover_services,
+            MSG_DISCOVER_CHARS: self._discover_characteristics,
+            MSG_READ: self._read,
+            MSG_ENABLE_NOTIFY: self._enable_notifications,
+            MSG_WRITE: self._write,
+        }.get(msg_id)
+        if handler is None:
+            return [frame(MSG_ERROR, seq, RESP_UNKNOWN_MESSAGE)]
+        return handler(client, Request(msg_id, seq, payload))
 
-        uid = payload[:16]
-        short = UUID_TO_SHORT.get(uid)
+    @staticmethod
+    def _discover_services(client: Client, req: Request) -> list[bytes]:
+        return [req.reply(RESP_OK, b"".join(u16(s) for s in SERVICES))]
 
-        if msg_id == MSG_DISCOVER_CHARS:
-            if short not in SERVICES:
-                return [frame(msg_id, seq, RESP_SERVICE_NOT_FOUND, uid)]
-            body = uid + b"".join(u16(c) + bytes([p]) for c, p in SERVICES[short])
-            return [frame(msg_id, seq, RESP_OK, body)]
+    @staticmethod
+    def _discover_characteristics(client: Client, req: Request) -> list[bytes]:
+        if req.short not in SERVICES:
+            return [req.reply(RESP_SERVICE_NOT_FOUND, req.uid)]
+        return [req.reply(RESP_OK, req.uid + b"".join(u16(c) + bytes([p]) for c, p in SERVICES[req.short]))]
 
-        if short not in CHAR_PROPS:
-            log.debug("app: message 0x%02X for unknown uuid %s", msg_id, uid.hex())
-            return [frame(msg_id, seq, RESP_CHAR_NOT_FOUND, uid)]
+    def _read(self, client: Client, req: Request) -> list[bytes]:
+        if req.short not in CHAR_PROPS:
+            return [req.unknown_characteristic()]
+        value = STATIC_READS.get(req.short)
+        if value is None:
+            value = self.value_of(req.short) or b""
+        return [req.reply(RESP_OK, req.uid + value)]
 
-        if msg_id == MSG_READ:
-            value = STATIC_READS.get(short)
-            if value is None:
-                value = self.value_of(short) or b""
-            return [frame(msg_id, seq, RESP_OK, uid + value)]
+    @staticmethod
+    def _enable_notifications(client: Client, req: Request) -> list[bytes]:
+        if req.short not in CHAR_PROPS:
+            return [req.unknown_characteristic()]
+        enable = req.payload[16] if len(req.payload) > 16 else 1
+        (client.notify.add if enable else client.notify.discard)(req.short)
+        log.debug("app: notifications 0x%04X %s", req.short, "on" if enable else "off")
+        return [req.reply(RESP_OK, req.uid)]
 
-        if msg_id == MSG_ENABLE_NOTIFY:
-            enable = payload[16] if len(payload) > 16 else 1
-            (client.notify.add if enable else client.notify.discard)(short)
-            log.debug("app: notifications 0x%04X %s", short, "on" if enable else "off")
-            return [frame(msg_id, seq, RESP_OK, uid)]
-
-        if msg_id == MSG_WRITE:
-            if short != FTMS_CONTROL_POINT:
-                return [frame(msg_id, seq, RESP_OP_NOT_SUPPORTED, uid)]
-            reply = self.control_point(payload[16:])
-            # write response, then the control point's indication with the result
-            return [frame(msg_id, seq, RESP_OK, uid), frame(MSG_NOTIFICATION, 0, RESP_OK, uid + reply)]
-
-        return [frame(MSG_ERROR, seq, RESP_UNKNOWN_MESSAGE)]
+    def _write(self, client: Client, req: Request) -> list[bytes]:
+        if req.short not in CHAR_PROPS:
+            return [req.unknown_characteristic()]
+        if req.short != FTMS_CONTROL_POINT:
+            return [req.reply(RESP_OP_NOT_SUPPORTED, req.uid)]
+        result = self.control_point(req.payload[16:])
+        # write response, then the control point's indication with the result
+        return [req.reply(RESP_OK, req.uid), frame(MSG_NOTIFICATION, 0, RESP_OK, req.uid + result)]
 
     # -- FTMS control point
     def control_point(self, data: bytes) -> bytes:
+        """Act on a control point write; returns the indication (0x80, op, result)."""
         if not data:
             return bytes([OP_RESPONSE, 0x00, RESULT_INVALID])
         op = data[0]
-        result = RESULT_SUCCESS
-        if op == OP_REQUEST_CONTROL:
-            log.info("app: request control")
-        elif op == OP_RESET:
-            log.info("app: reset")
-        elif op == OP_TARGET_RESISTANCE and len(data) >= 2:
-            level = data[1] * 0.1  # 0.1 units, 0..25.5
-            log.info("app: resistance level %.1f", level)
-            self.controls.basic_resistance(level / 25.5 * 100)
-        elif op == OP_TARGET_POWER and len(data) >= 3:
-            watts = struct.unpack("<h", data[1:3])[0]
-            log.info("app: target power %d W", watts)
-            self.controls.target_power(watts)
-            self.status(bytes([0x08]) + data[1:3])
-        elif op in (OP_START, OP_STOP):
-            log.info("app: %s", "start" if op == OP_START else "stop")
-        elif op == OP_SIMULATION and len(data) >= 7:
-            _wind, grade = struct.unpack("<hh", data[1:5])  # wind 0.001 m/s, grade 0.01 %
-            crr = data[5] * 0.0001
-            if (grade, data[5]) != self._last_sim:  # apps resend this every second
-                log.info("app: simulation grade %+.1f%% crr %.4f", grade / 100.0, crr)
-                self._last_sim = (grade, data[5])
-            self.controls.simulation(grade / 100.0, crr)
-            self.status(bytes([0x12]) + data[1:7])
-        else:
+        min_length, handler = {
+            OP_REQUEST_CONTROL: (1, lambda _d: log.info("app: request control")),
+            OP_RESET: (1, lambda _d: log.info("app: reset")),
+            OP_TARGET_RESISTANCE: (2, self._target_resistance),
+            OP_TARGET_POWER: (3, self._target_power),
+            OP_START: (1, lambda _d: log.info("app: start")),
+            OP_STOP: (1, lambda _d: log.info("app: stop")),
+            OP_SIMULATION: (7, self._simulation),
+        }.get(op, (None, None))
+        if handler is None or len(data) < min_length:
             log.info("app: unsupported control op 0x%02X %s", op, data.hex())
-            result = RESULT_NOT_SUPPORTED
-        return bytes([OP_RESPONSE, op, result])
+            return bytes([OP_RESPONSE, op, RESULT_NOT_SUPPORTED])
+        handler(data)
+        return bytes([OP_RESPONSE, op, RESULT_SUCCESS])
+
+    def _target_resistance(self, data: bytes) -> None:
+        level = data[1] * 0.1  # 0.1 units, 0..25.5
+        log.info("app: resistance level %.1f", level)
+        self.controls.basic_resistance(level / 25.5 * 100)
+
+    def _target_power(self, data: bytes) -> None:
+        watts = struct.unpack("<h", data[1:3])[0]
+        log.info("app: target power %d W", watts)
+        self.controls.target_power(watts)
+        self.status(bytes([0x08]) + data[1:3])
+
+    def _simulation(self, data: bytes) -> None:
+        _wind, grade = struct.unpack("<hh", data[1:5])  # wind 0.001 m/s, grade 0.01 %
+        crr = data[5] * 0.0001
+        if (grade, data[5]) != self._last_sim:  # apps resend this every second
+            log.info("app: simulation grade %+.1f%% crr %.4f", grade / 100.0, crr)
+            self._last_sim = (grade, data[5])
+        self.controls.simulation(grade / 100.0, crr)
+        self.status(bytes([0x12]) + data[1:7])
 
     def status(self, value: bytes) -> None:
         """Send a Fitness Machine Status notification to subscribed apps."""

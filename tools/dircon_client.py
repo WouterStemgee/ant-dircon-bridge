@@ -51,6 +51,44 @@ class Client:
                 self.buf = self.buf[6 + length :]
 
 
+def _bike_data(value: bytes) -> str:
+    flags, speed, cadence, power = struct.unpack("<HHHh", value[:8])
+    hr = value[8] if flags & 0x200 and len(value) > 8 else None
+    return f"bike: {speed / 100:5.1f} km/h  {cadence / 2:3.0f} rpm  {power:4d} W  HR {hr or '--'}"
+
+
+NOTIFICATIONS = {
+    0x2AD2: _bike_data,
+    0x2A37: lambda v: f"heart rate: {v[1]} bpm",
+    0x2AD9: lambda v: f"control point reply: op 0x{v[1]:02X} result {v[2]} (1 = success)",
+}
+
+
+def describe_notification(char: int, value: bytes) -> str:
+    fmt = NOTIFICATIONS.get(char)
+    return fmt(value) if fmt else f"notification 0x{char:04X}: {value.hex()}"
+
+
+def describe(msg: int, resp: int, payload: bytes) -> str | None:
+    if msg == 0x01:
+        return "services: " + ", ".join(f"0x{short_of(payload[i : i + 16]):04X}" for i in range(0, len(payload), 16))
+    if msg == 0x06:
+        return describe_notification(short_of(payload[:16]), payload[16:])
+    if resp != 0:
+        return f"message 0x{msg:02X} answered with error {resp}"
+    return None
+
+
+def subscribe(c: Client, power: int | None) -> None:
+    c.send(0x01)  # discover services
+    c.send(0x05, u16(0x2AD2) + b"\x01")  # indoor bike data notifications
+    c.send(0x05, u16(0x2A37) + b"\x01")  # heart rate notifications
+    if power is not None:
+        c.send(0x05, u16(0x2AD9) + b"\x01")  # control point indications
+        c.send(0x04, u16(0x2AD9) + b"\x00")  # request control
+        c.send(0x04, u16(0x2AD9) + b"\x05" + struct.pack("<h", power))  # target power
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--host", default="127.0.0.1")
@@ -60,31 +98,10 @@ def main() -> None:
     args = ap.parse_args()
 
     c = Client(args.host, args.port)
-    c.send(0x01)  # discover services
-    c.send(0x05, u16(0x2AD2) + b"\x01")  # indoor bike data notifications
-    c.send(0x05, u16(0x2A37) + b"\x01")  # heart rate notifications
-    if args.power is not None:
-        c.send(0x05, u16(0x2AD9) + b"\x01")  # control point indications
-        c.send(0x04, u16(0x2AD9) + b"\x00")  # request control
-        c.send(0x04, u16(0x2AD9) + b"\x05" + struct.pack("<h", args.power))  # target power
-
-    for msg, resp, p in c.frames(time.time() + args.seconds):
-        if msg == 0x01:
-            print("services:", ", ".join(f"0x{short_of(p[i : i + 16]):04X}" for i in range(0, len(p), 16)))
-        elif msg == 0x06:
-            char, value = short_of(p[:16]), p[16:]
-            if char == 0x2AD2:
-                flags, speed, cadence, power = struct.unpack("<HHHh", value[:8])
-                hr = value[8] if flags & 0x200 and len(value) > 8 else None
-                print(f"bike: {speed / 100:5.1f} km/h  {cadence / 2:3.0f} rpm  {power:4d} W  HR {hr or '--'}")
-            elif char == 0x2A37:
-                print(f"heart rate: {value[1]} bpm")
-            elif char == 0x2AD9:
-                print(f"control point reply: op 0x{value[1]:02X} result {value[2]} (1 = success)")
-            else:
-                print(f"notification 0x{char:04X}: {value.hex()}")
-        elif resp != 0:
-            print(f"message 0x{msg:02X} answered with error {resp}")
+    subscribe(c, args.power)
+    for msg, resp, payload in c.frames(time.time() + args.seconds):
+        if (line := describe(msg, resp, payload)) is not None:
+            print(line)
     c.sock.close()
 
 
